@@ -1,0 +1,18 @@
+# Data and anything derived from your chats — never commit
+snapshot/
+imports/
+cache/
+*.db
+*.db-wal
+*.db-shm
+
+# The read-only bridge (cloned in by setup.sh) is its own repo
+ingest/
+
+# Local environment / config
+.venv/
+analysis/.model
+
+# Misc
+*.log
+__pycache__/

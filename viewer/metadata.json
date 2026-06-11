@@ -1,0 +1,15 @@
+{
+  "title": "WhatsApp - read-only snapshot",
+  "description_html": "Local, read-only analysis snapshot. No write or send path.",
+  "databases": {
+    "messages_snapshot": {
+      "tables": {
+        "messages": {
+          "fts_table": "messages_fts",
+          "fts_pk": "rowid",
+          "sort_desc": "timestamp"
+        }
+      }
+    }
+  }
+}
