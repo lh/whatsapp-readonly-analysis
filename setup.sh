@@ -42,6 +42,17 @@ if [[ "$OS" == "Darwin" ]] && ! have brew; then
   warn "Homebrew not found — it's the easiest way to install prerequisites on macOS."
   echo "   Install it from https://brew.sh then re-run ./setup.sh"
 fi
+if [[ "$OS" == "Darwin" ]] && ! xcode-select -p >/dev/null 2>&1; then
+  warn "Xcode Command Line Tools (C compiler) are needed to build the bridge."
+  if ask "Run 'xcode-select --install' now? A GUI installer will open."; then
+    xcode-select --install || true
+    die "Finish the Command Line Tools install, then re-run ./setup.sh"
+  else
+    die "Install them with: xcode-select --install"
+  fi
+else
+  [[ "$OS" == "Darwin" ]] && ok "Xcode Command Line Tools present"
+fi
 require git    git    "Needed to fetch the read-only bridge."
 require go     go     "Needed to build the bridge (https://go.dev/dl)."
 require python3 python "Python 3.11+ required."
