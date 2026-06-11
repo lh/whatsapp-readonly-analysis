@@ -32,6 +32,41 @@ require() {  # require <cmd> <formula> <hint>
   fi
 }
 
+ollama_up() { ollama list >/dev/null 2>&1; }
+
+start_ollama() {
+  ollama_up && { ok "Ollama server up"; return 0; }
+  warn "Ollama server not responding; starting it..."
+  nohup ollama serve >/tmp/ollama-serve.log 2>&1 &
+  for _ in $(seq 1 10); do sleep 1; ollama_up && { ok "Ollama server up"; return 0; }; done
+  die "Could not start 'ollama serve'. Start it manually and re-run."
+}
+
+update_ollama() {  # returns 0 if an update was performed
+  if [[ "$OS" == "Darwin" ]]; then
+    if brew list ollama >/dev/null 2>&1; then
+      ask "Update Ollama with 'brew upgrade ollama'?" && { brew upgrade ollama; return 0; }
+    else
+      warn "Your Ollama isn't Homebrew-managed (likely the Ollama.app)."
+      echo "   Update it from https://ollama.com/download (or the app's updater), then re-run ./setup.sh."
+    fi
+    return 1
+  fi
+  ask "Update Ollama via the official install script?" && { curl -fsSL https://ollama.com/install.sh | sh; return 0; }
+  return 1
+}
+
+pull_model() {  # $1 = tag. Detects 'too old' and offers to update + retry.
+  local log=/tmp/wa-ollama-pull.log
+  ollama pull "$1" 2>&1 | tee "$log"
+  (( ${PIPESTATUS[0]} == 0 )) && return 0
+  if grep -qiE "newer version|requires|412|too old" "$log"; then
+    warn "This Ollama is too old to pull $1 (Gemma 4 needs a recent Ollama)."
+    if update_ollama; then start_ollama; echo "   Retrying pull..."; ollama pull "$1"; return $?; fi
+  fi
+  return 1
+}
+
 say "WhatsApp read-only analysis — setup"
 echo "   This is read-only: nothing here can send a WhatsApp message or leave your machine."
 echo "   You'll link a companion device by scanning a QR, then analyse locally with Ollama."
@@ -67,12 +102,7 @@ else
     curl -fsSL https://ollama.com/install.sh | sh || die "Ollama install failed"
   else die "Install Ollama from https://ollama.com then re-run."; fi
 fi
-if ! ollama list >/dev/null 2>&1; then
-  warn "Ollama server not responding; starting it in the background..."
-  nohup ollama serve >/tmp/ollama-serve.log 2>&1 &
-  for _ in 1 2 3 4 5 6 7 8; do sleep 1; ollama list >/dev/null 2>&1 && break; done
-  ollama list >/dev/null 2>&1 && ok "Ollama server up" || die "Could not start 'ollama serve'."
-else ok "Ollama server up"; fi
+start_ollama
 
 # ---- 3. Pick + pull a model by RAM -----------------------------------------
 say "Choosing a model for your hardware"
@@ -86,7 +116,9 @@ else MODEL="gemma4:12b-it-qat"; note="(~7 GB; tight on <16 GB — may be slow)";
 echo "   Recommended: $MODEL $note"
 if ! ask "Use this model?"; then read -rp "   Enter an Ollama model tag to use instead: " MODEL; fi
 if ollama list 2>/dev/null | grep -q "^${MODEL%% *}"; then ok "$MODEL already pulled"
-else echo "   Pulling $MODEL (one-time, large)..."; ollama pull "$MODEL" || die "Pull failed."; fi
+else echo "   Pulling $MODEL (one-time, large)..."
+  pull_model "$MODEL" || die "Could not pull $MODEL. Update Ollama (https://ollama.com/download) and re-run."
+fi
 printf '%s\n' "$MODEL" > "$ROOT/analysis/.model"
 ok "Model recorded in analysis/.model"
 
