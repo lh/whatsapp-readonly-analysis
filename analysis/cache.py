@@ -23,6 +23,11 @@ def _conn():
         since TEXT, until TEXT, model TEXT,
         n_messages INTEGER, report TEXT,
         created_at TEXT, saved INTEGER DEFAULT 0,
+        -- The key has no backend column: it assumes one backend per environment
+        -- ($WA_BACKEND_URL set once). If you switch backends while keeping the same
+        -- model string, clear the cache (or a report from the old backend is served
+        -- labelled as the new one). Add a backend column only if the viewer ever
+        -- selects backend per request.
         UNIQUE(chat_jid, mode, since, until, model))""")
     return c
 

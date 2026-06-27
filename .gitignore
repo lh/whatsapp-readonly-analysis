@@ -12,6 +12,10 @@ ingest/
 # Local environment / config
 .venv/
 analysis/.model
+analysis/.wa-env
+
+# Downloaded model weights (GGUF, multi-GB)
+models/
 
 # Misc
 *.log

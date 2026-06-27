@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Summarise a slice of WhatsApp history with a local LLM (Ollama / Gemma 4).
+"""Summarise a slice of WhatsApp history with a local LLM (default Gemma 4 via Ollama).
 
 Deterministic SQL does the slicing and counting; the model only synthesises.
-Reads the read-only snapshot exclusively. No network except localhost Ollama.
+Reads the read-only snapshot exclusively. Talks to a local OpenAI-compatible server
+on localhost only ($WA_BACKEND_URL; Ollama, llama.cpp, or MLX). No other network.
 
 Examples:
   # list the biggest chats so you can pick one
@@ -21,7 +22,18 @@ import urllib.request
 from pathlib import Path
 
 SNAPSHOT = Path(__file__).resolve().parent.parent / "snapshot" / "messages_snapshot.db"
-OLLAMA_URL = "http://localhost:11434/api/chat"
+
+# Backend: any local OpenAI-compatible server (/v1/chat/completions). Ollama, llama.cpp's
+# llama-server, and MLX's mlx_lm.server all qualify. Default targets Ollama's /v1 endpoint
+# so the incumbent stays the zero-config rollback; override with $WA_BACKEND_URL.
+DEFAULT_BACKEND_URL = "http://localhost:11434/v1"
+BACKEND_URL = os.environ.get("WA_BACKEND_URL", DEFAULT_BACKEND_URL).rstrip("/")
+
+# Bench-only seam: when set, call_chat prepends this to the system prompt so each run
+# has a unique prefix that defeats server-side prompt/KV caching (otherwise repeated
+# identical benchmark runs report cached, non-representative prefill). Empty = no-op
+# in production.
+PROMPT_NONCE = ""
 
 
 def _default_model():
@@ -37,10 +49,32 @@ def _default_model():
 
 
 DEFAULT_MODEL = _default_model()
-NUM_CTX = 32768          # context window we ask Ollama to allocate (fits 48GB)
+# Single source of truth for context: drives both the client-side chunking budget
+# (transcript_budget_chars) and the startup context probe. On /v1 the server's real
+# context is set at launch (llama.cpp -c, Ollama OLLAMA_CONTEXT_LENGTH), so this value
+# and the serve-layer setting MUST agree or transcripts silently truncate.
+NUM_CTX = int(os.environ.get("WA_NUM_CTX", "32768"))   # fits 48GB
 OUTPUT_RESERVE = 2500    # tokens left for the model's reply
+
+# Optional output cap. Unset (0) => the request omits max_tokens, so Ollama/llama.cpp
+# generate until EOS (reports may run long). REQUIRED for MLX: mlx_lm.server defaults to
+# a tiny max_tokens and otherwise truncates every reply (often entirely inside its
+# reasoning block, yielding empty content). Set generously so real reports finish on
+# `stop`, not `length`.
+MAX_TOKENS = int(os.environ.get("WA_MAX_TOKENS", "0"))
+
+# Reasoning control. Unset => send nothing (backend default; current behaviour). When set,
+# pass chat_template_kwargs.enable_thinking to the server. Disabling reasoning on the
+# extractive map step is ~2-4x cheaper at equal specificity and sidesteps the Gemma-4 MLX
+# runaway-reasoning bug (ml-explore/mlx-lm#1352, empty content / finish_reason=length).
+# Honoured by mlx_lm.server and llama-server; verify per backend (Ollama may differ).
+_thinking = os.environ.get("WA_ENABLE_THINKING")
+ENABLE_THINKING = None if _thinking is None else _thinking.strip().lower() in ("1", "true", "yes", "on")
+
 OVERHEAD = 800           # system prompt + framing
-CHARS_PER_TOKEN = 4      # rough estimate for budgeting
+CHARS_PER_TOKEN = 2.5    # WhatsApp transcripts measured ~2.7 chars/token (LIDs, phone
+                         # numbers, timestamps tokenize densely). 2.5 keeps map-reduce
+                         # chunks under context; =4 silently overflowed it.
 
 _BASE = ("You are an analyst reading a slice of a WhatsApp group chat. Use ONLY what is "
          "actually in the transcript; never invent. Be faithful and concrete, cite "
@@ -146,9 +180,12 @@ def fetch_slice(conn, jid, since, until, max_messages):
 
 
 MAP_PROMPT = _BASE + """This is one part of a longer chat, given in chronological order.
-Produce TERSE notes that preserve dates: key themes/topics, decisions, commitments,
-disputes, notable events, and open questions in this part. No intro or conclusion -
-just the notes. They will be combined with notes from other parts for a final analysis."""
+Produce TERSE notes in CHRONOLOGICAL ORDER, grouped under bold date or date-range
+headings (e.g. **2026-04-16 to 2026-04-17**). Under each heading, bullet the key
+themes/topics, decisions, commitments, disputes, notable events, and open questions
+from that period. Every note must stay attached to its date heading; do not regroup
+by theme. No intro or conclusion - just the dated notes. They will be combined with
+notes from other parts for a final analysis."""
 
 
 def format_line(row) -> str:
@@ -162,7 +199,7 @@ def format_transcript(rows) -> str:
 
 
 def transcript_budget_chars() -> int:
-    return (NUM_CTX - OUTPUT_RESERVE - OVERHEAD) * CHARS_PER_TOKEN
+    return int((NUM_CTX - OUTPUT_RESERVE - OVERHEAD) * CHARS_PER_TOKEN)
 
 
 def chunk_rows(rows, budget_chars):
@@ -178,26 +215,79 @@ def chunk_rows(rows, budget_chars):
     return chunks
 
 
-def call_ollama(model: str, system: str, user: str, temperature: float) -> str:
-    body = json.dumps({
+_probed_urls: set[str] = set()
+
+
+def _probe_context(base_url: str) -> None:
+    """Verify the server's real context window is at least NUM_CTX, once per URL.
+
+    llama.cpp's llama-server exposes /props with n_ctx; if it reports less than the
+    client's chunking budget we fail loud rather than truncate transcripts silently
+    (the bug that bit twice before num_ctx was forced). Backends without /props (Ollama
+    /v1, MLX) can't be read this way, so they degrade to a warning: their context must
+    be guaranteed at launch (OLLAMA_CONTEXT_LENGTH / model config)."""
+    if base_url in _probed_urls:
+        return
+    _probed_urls.add(base_url)
+    root = base_url[:-3] if base_url.endswith("/v1") else base_url
+    props_url = root.rstrip("/") + "/props"
+    try:
+        with urllib.request.urlopen(props_url, timeout=5) as resp:
+            props = json.load(resp)
+    except (urllib.error.URLError, ValueError):
+        print(f"note: backend at {base_url} exposes no /props; cannot verify its context "
+              f"matches WA_NUM_CTX={NUM_CTX}. Ensure it was started with at least that "
+              f"context (Ollama: OLLAMA_CONTEXT_LENGTH={NUM_CTX}).", file=sys.stderr)
+        return
+    n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
+    if n_ctx and n_ctx < NUM_CTX:
+        raise RuntimeError(
+            f"server context {n_ctx} < client budget WA_NUM_CTX={NUM_CTX}; transcripts "
+            f"will be truncated. Restart the server with context >= {NUM_CTX} "
+            f"(llama.cpp: -c {NUM_CTX}), or set WA_NUM_CTX={n_ctx} to match.")
+
+
+def call_chat(model: str, system: str, user: str, temperature: float) -> str:
+    """Synthesise one completion via a local OpenAI-compatible /v1 endpoint.
+
+    Context is a serve-layer concern on /v1 (see NUM_CTX / _probe_context); it is not
+    sent per-request. max_tokens is omitted by default (reports may legitimately run
+    long); set $WA_MAX_TOKENS to cap output (required for MLX, see MAX_TOKENS)."""
+    _probe_context(BACKEND_URL)
+    if PROMPT_NONCE:
+        system = f"{PROMPT_NONCE}\n{system}"
+    url = f"{BACKEND_URL}/chat/completions"
+    payload = {
         "model": model,
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
         "stream": False,
-        "options": {"num_ctx": NUM_CTX, "temperature": temperature},
-    }).encode()
-    req = urllib.request.Request(OLLAMA_URL, data=body,
+        "temperature": temperature,
+    }
+    if MAX_TOKENS:
+        payload["max_tokens"] = MAX_TOKENS
+    if ENABLE_THINKING is not None:
+        # Reasoning control is backend-dialect-specific: mlx_lm/llama-server read the jinja
+        # chat_template_kwargs.enable_thinking; Ollama ignores that and reads the OpenAI
+        # reasoning_effort. Send both when disabling - each backend honours the one it
+        # understands and ignores the other (both mean "off", so no conflict).
+        payload["chat_template_kwargs"] = {"enable_thinking": ENABLE_THINKING}
+        if not ENABLE_THINKING:
+            payload["reasoning_effort"] = "none"
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=body,
                                  headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=900) as resp:
             data = json.load(resp)
     except urllib.error.URLError as e:
-        raise RuntimeError(f"could not reach Ollama at {OLLAMA_URL} ({e.reason}). "
-                           f"Is `ollama serve` running and the model pulled?")
+        raise RuntimeError(f"could not reach a local OpenAI-compatible server at {url} "
+                           f"({e.reason}). Is the backend running and the model loaded? "
+                           f"(default: `ollama serve`; override with $WA_BACKEND_URL)")
     try:
-        return data["message"]["content"]
-    except (KeyError, TypeError):
-        raise RuntimeError(f"unexpected Ollama response: {json.dumps(data)[:500]}")
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, TypeError, IndexError):
+        raise RuntimeError(f"unexpected response from {url}: {json.dumps(data)[:500]}")
 
 
 def run_analysis(model, mode, name, window, rows, temperature):
@@ -207,7 +297,7 @@ def run_analysis(model, mode, name, window, rows, temperature):
 
     if len(transcript) <= budget:
         user = f"Chat: {name}\nWindow: {window}\nMessages: {len(rows)}\n\nTranscript:\n{transcript}"
-        return call_ollama(model, PROMPTS[mode], user, temperature)
+        return call_chat(model, PROMPTS[mode], user, temperature)
 
     # Map: summarise each chunk into dated notes.
     chunks = chunk_rows(rows, budget)
@@ -217,14 +307,14 @@ def run_analysis(model, mode, name, window, rows, temperature):
         print(f"  mapping chunk {i}/{len(chunks)} ({len(ch)} msgs) ...", file=sys.stderr)
         u = f"Chat: {name}\nPart {i} of {len(chunks)}\n\nTranscript:\n{format_transcript(ch)}"
         notes.append(f"--- Notes from part {i} ({ch[0][0][:10]} .. {ch[-1][0][:10]}) ---\n"
-                     + call_ollama(model, MAP_PROMPT, u, temperature))
+                     + call_chat(model, MAP_PROMPT, u, temperature))
 
     # Reduce: synthesise the requested report from the combined notes.
     print("  reducing notes into final report ...", file=sys.stderr)
     combined = "\n\n".join(notes)
     u = (f"Chat: {name}\nWindow: {window}\nThese are chronological notes distilled from "
          f"the full chat ({len(chunks)} parts). Base your analysis ONLY on them:\n\n{combined}")
-    return call_ollama(model, PROMPTS[mode], u, temperature)
+    return call_chat(model, PROMPTS[mode], u, temperature)
 
 
 def main() -> None:
@@ -255,12 +345,12 @@ def main() -> None:
         sys.exit(f"No text messages in '{name}' for the given range.")
 
     window = f"{args.since or 'start'} .. {args.until or 'end'}"
-    approx_tokens = len(format_transcript(rows)) // CHARS_PER_TOKEN
+    approx_tokens = int(len(format_transcript(rows)) / CHARS_PER_TOKEN)
     print(f"Chat: {name} ({jid})", file=sys.stderr)
     print(f"Slice: {len(rows)} messages, {window}, ~{approx_tokens:,} tokens"
           + (" [capped by --max-messages]" if truncated else ""), file=sys.stderr)
-    print(f"Mode: {args.mode}. Synthesising with {args.model} (num_ctx={NUM_CTX}) ...\n",
-          file=sys.stderr)
+    print(f"Mode: {args.mode}. Synthesising with {args.model} via {BACKEND_URL} "
+          f"(num_ctx={NUM_CTX}) ...\n", file=sys.stderr)
     try:
         print(run_analysis(args.model, args.mode, name, window, rows, args.temperature))
     except RuntimeError as e:
